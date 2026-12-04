@@ -18,7 +18,7 @@ def main():
         "macro", "export", "cast", "test-pattern", "pjlink",
         "firewall", "moderator", "whiteboard", "fcn", "encrypt",
         "doctor", "check",
-        "-h", "--help",
+        "-h", "--help", "-V", "--version",
     }
 
     # Are we trying to run a CLI command?

@@ -26,6 +26,15 @@ log = logging.getLogger(__name__)
 ESCVP_PORT = 3629
 HANDSHAKE = b"ESC/VP.net\x10\x03\x00\x00\x00\x00"
 HANDSHAKE_REPLY = b"ESC/VP.net\x10\x03\x00\x00\x20\x00"
+CONNECT_STATUS_OK = 0x20
+CONNECT_REJECTION_REASONS: dict[int, str] = {
+    0x40: "Bad Request",
+    0x41: "Unauthorized (password required)",
+    0x43: "Forbidden (invalid password)",
+    0x45: "Request not allowed",
+    0x53: "Service Unavailable (projector busy)",
+    0x55: "Protocol Version Not Supported",
+}
 CMD_TERMINATOR = b"\r"
 PROMPT = b":"
 CONNECT_TIMEOUT = 5.0
@@ -43,6 +52,16 @@ class ProjectorAuthRequiredError(ProjectorError):
     def __init__(self, message: str, host: str = ""):
         super().__init__(message)
         self.host = host
+
+
+class ProjectorRejectedError(ProjectorError):
+    """Raised when a reachable projector explicitly rejects the CONNECT request."""
+
+    def __init__(self, message: str, status_code: int, reason: str = "", retryable: bool = False):
+        super().__init__(message)
+        self.status_code = status_code
+        self.reason = reason
+        self.retryable = retryable
 
 
 class ProjectorUnreachableError(ProjectorError):
@@ -208,6 +227,7 @@ class EscVpNetClient:
         self._writer: asyncio.StreamWriter | None = None
         self._keepalive_task: asyncio.Task | None = None
         self._lock: asyncio.Lock | None = None
+        self._connect_lock: asyncio.Lock | None = None
         self._unread_buffer: bytearray = bytearray()
         self._connected = False
 
@@ -219,81 +239,166 @@ class EscVpNetClient:
         return self._lock
 
     @property
+    def _conn_lock(self) -> asyncio.Lock:
+        """Lazily initialize connection serialization lock."""
+        if self._connect_lock is None:
+            self._connect_lock = asyncio.Lock()
+        return self._connect_lock
+
+    @property
     def connected(self) -> bool:
         """True if the client has an active connection to the projector."""
         return self._connected and self._writer is not None
 
-    async def _attempt_connect(self) -> None:
-        self._unread_buffer.clear()
+    async def _close_writer(self, writer: asyncio.StreamWriter) -> None:
+        """Close a specific attempt's StreamWriter without touching shared state."""
+        writer.close()
         try:
-            self._reader, self._writer = await asyncio.wait_for(
+            await writer.wait_closed()
+        except OSError:
+            pass
+
+    @staticmethod
+    def _build_connect_packet(password: str = "") -> bytes:
+        """Build a 16-byte CONNECT request, or 34-byte request with Password header (section 5.6.3)."""
+        if not password:
+            return HANDSHAKE
+        pwd_bytes = password.encode("ascii", errors="ignore")[:16].ljust(16, b"\x00")
+        return HANDSHAKE[:-1] + b"\x01\x01\x01" + pwd_bytes
+
+    def _validate_connect_reply(self, reply: bytes) -> None:
+        """Validate the 16-byte CONNECT response, distinguishing rejections from malformed data."""
+        # CONNECT replies use status 0x20 (OK), not the request's 0x00 (section 5.6.3).
+        if reply == HANDSHAKE_REPLY:
+            return
+
+        # Structurally valid CONNECT header (protocol v1.0, type 0x03, seq 0x0000, headers 0x00)
+        if len(reply) == len(HANDSHAKE) and reply[:14] == HANDSHAKE[:14] and reply[15] == 0x00:
+            status = reply[14]
+            reason = CONNECT_REJECTION_REASONS.get(status)
+            if status in (0x41, 0x43):
+                err = ProjectorAuthRequiredError(
+                    f"Projector at {self.host} rejected CONNECT (0x{status:02x}: {reason})",
+                    host=self.host,
+                )
+                err.status_code = status  # type: ignore[attr-defined]
+                raise err
+            if reason is not None:
+                raise ProjectorRejectedError(
+                    f"Projector at {self.host} rejected CONNECT (0x{status:02x}: {reason})",
+                    status_code=status,
+                    reason=reason,
+                    retryable=(status == 0x53),
+                )
+
+        raise ProjectorError(f"Unexpected handshake reply from {self.host}: {reply!r}")
+
+    async def _attempt_connect(self, use_password_header: bool = False) -> None:
+        try:
+            reader, writer = await asyncio.wait_for(
                 asyncio.open_connection(self.host, self.port),
                 timeout=CONNECT_TIMEOUT,
             )
         except (OSError, asyncio.TimeoutError) as e:
             raise ProjectorError(f"Could not reach {self.host}:{self.port}: {e}") from e
 
-        self._writer.write(HANDSHAKE)
-        await self._writer.drain()
+        unread = bytearray()
+        retry_with_password = False
         try:
-            reply = await asyncio.wait_for(
-                self._reader.readexactly(len(HANDSHAKE)), timeout=CONNECT_TIMEOUT
-            )
-        except (asyncio.IncompleteReadError, asyncio.TimeoutError) as e:
-            raise ProjectorError(f"Handshake with {self.host} failed: {e}") from e
+            packet = self._build_connect_packet(self.password if use_password_header else "")
+            try:
+                writer.write(packet)
+                await writer.drain()
+                reply = await asyncio.wait_for(
+                    reader.readexactly(len(HANDSHAKE)), timeout=CONNECT_TIMEOUT
+                )
+            except (OSError, asyncio.IncompleteReadError, asyncio.TimeoutError) as e:
+                raise ProjectorError(f"Handshake with {self.host} failed: {e}") from e
 
-        # CONNECT replies use status 0x20 (OK), not the request's 0x00 (section 5.6.3).
-        if reply != HANDSHAKE_REPLY:
-            raise ProjectorError(f"Unexpected handshake reply from {self.host}: {reply!r}")
+            try:
+                self._validate_connect_reply(reply)
+            except ProjectorAuthRequiredError as auth_err:
+                if (
+                    not use_password_header
+                    and self.password
+                    and getattr(auth_err, "status_code", None) == 0x41
+                ):
+                    retry_with_password = True
+                else:
+                    raise
 
-        log.debug("Connected and handshook with %s:%s", self.host, self.port)
+            if not retry_with_password:
+                log.debug("Connected and handshook with %s:%s", self.host, self.port)
 
-        # Handle password authentication if the projector requires it.
-        # Some projectors send a password challenge after the handshake.
-        # The challenge format is: "ESCA" + 16-byte random salt.
-        # We respond with MD5(salt + password).
-        try:
-            challenge = await asyncio.wait_for(
-                self._reader.read(20), timeout=0.8
-            )
-            if challenge and len(challenge) >= 20 and challenge[:4] == b"ESCA":
-                if not self.password:
-                    raise ProjectorAuthRequiredError(
-                        f"Projector at {self.host} requires a password or connection keyword.",
-                        host=self.host,
-                    )
-                salt = challenge[4:20]
-                digest = hashlib.md5(salt + self.password.encode("utf-8")).hexdigest()
-                self._writer.write(digest.encode("ascii"))
-                await self._writer.drain()
-                log.debug("ESC/VP.net password authentication sent to %s", self.host)
-            elif challenge:
-                # Not a password challenge - buffer the bytes (e.g. prompt b":") for the first command
-                self._unread_buffer.extend(challenge)
-                log.debug("Buffered non-challenge bytes after handshake from %s: %r", self.host, challenge)
-        except asyncio.TimeoutError:
-            log.debug("No password challenge from %s (auth not required)", self.host)
+                # Handle password authentication if the projector uses ESCA salt challenge.
+                # Some projectors send "ESCA" + 16-byte random salt after 0x20 OK;
+                # we respond with MD5(salt + password).
+                try:
+                    challenge = await asyncio.wait_for(reader.read(20), timeout=0.8)
+                    if challenge and len(challenge) >= 20 and challenge[:4] == b"ESCA":
+                        if not self.password:
+                            raise ProjectorAuthRequiredError(
+                                f"Projector at {self.host} requires a password or connection keyword.",
+                                host=self.host,
+                            )
+                        salt = challenge[4:20]
+                        digest = hashlib.md5(salt + self.password.encode("utf-8")).hexdigest()
+                        writer.write(digest.encode("ascii"))
+                        await writer.drain()
+                        log.debug("ESC/VP.net password authentication sent to %s", self.host)
+                    elif challenge:
+                        # Not a password challenge - buffer the bytes (e.g. prompt b":") for the first command
+                        unread.extend(challenge)
+                        log.debug("Buffered non-challenge bytes after handshake from %s: %r", self.host, challenge)
+                except asyncio.TimeoutError:
+                    log.debug("No password challenge from %s (auth not required)", self.host)
+                except (OSError, asyncio.IncompleteReadError) as e:
+                    raise ProjectorError(f"Authentication handshake with {self.host} failed: {e}") from e
+        except BaseException:
+            await self._close_writer(writer)
+            raise
 
+        if retry_with_password:
+            await self._close_writer(writer)
+            await self._attempt_connect(use_password_header=True)
+            return
+
+        self._reader = reader
+        self._writer = writer
+        self._unread_buffer = unread
         self._connected = True
 
     async def connect(self) -> None:
-        retries = 0
-        delay = 0.5
-        while retries < MAX_RETRIES:
-            try:
-                await self._attempt_connect()
+        async with self._conn_lock:
+            if self.connected:
                 return
-            except ProjectorError as e:
-                await self.close()
-                retries += 1
-                if retries == MAX_RETRIES:
-                    self._connected = False
-                    raise ProjectorUnreachableError(
-                        f"Failed to connect after {MAX_RETRIES} attempts: {e}"
-                    ) from e
-                log.warning(f"Connection attempt {retries} failed: {e}. Retrying in {delay}s...")
-                await asyncio.sleep(delay)
-                delay *= 3.0  # 0.5, 1.5, 4.5
+            retries = 0
+            delay = 0.5
+            while retries < MAX_RETRIES:
+                try:
+                    await self._attempt_connect()
+                    return
+                except ProjectorAuthRequiredError:
+                    raise
+                except ProjectorRejectedError as e:
+                    if not e.retryable:
+                        raise
+                    retries += 1
+                    if retries == MAX_RETRIES:
+                        raise
+                    log.warning(f"Connection attempt {retries} rejected: {e}. Retrying in {delay}s...")
+                    await asyncio.sleep(delay)
+                    delay *= 3.0  # 0.5, 1.5, 4.5
+                except ProjectorError as e:
+                    retries += 1
+                    if retries == MAX_RETRIES:
+                        self._connected = False
+                        raise ProjectorUnreachableError(
+                            f"Failed to connect after {MAX_RETRIES} attempts: {e}"
+                        ) from e
+                    log.warning(f"Connection attempt {retries} failed: {e}. Retrying in {delay}s...")
+                    await asyncio.sleep(delay)
+                    delay *= 3.0  # 0.5, 1.5, 4.5
 
     async def _keepalive_loop(self):
         try:
@@ -310,8 +415,11 @@ class EscVpNetClient:
         except Exception as e:
             log.debug(f"Keepalive failed: {e}")
             self._connected = False
+            writer = self._writer
             self._writer = None
             self._reader = None
+            if writer is not None:
+                await self._close_writer(writer)
 
     def start_keepalive(self):
         if self._keepalive_task is None:

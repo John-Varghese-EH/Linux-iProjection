@@ -35,9 +35,9 @@ flatpak:
 flatpak-bundle: flatpak
 	@echo "Packaging distributable .flatpak bundle …"
 	mkdir -p dist
-	flatpak build-bundle repo dist/linux-iprojection-nixos-x86_64.flatpak $(APP_ID)
-	@echo "Bundle: dist/linux-iprojection-nixos-x86_64.flatpak"
-	sha256sum dist/linux-iprojection-nixos-x86_64.flatpak
+	flatpak build-bundle repo dist/linux-iprojection-x86_64.flatpak $(APP_ID)
+	@echo "Bundle: dist/linux-iprojection-x86_64.flatpak"
+	sha256sum dist/linux-iprojection-x86_64.flatpak
 
 flatpak-verify:
 	@echo "Verifying x264enc + synthetic encode inside the built sandbox …"
@@ -73,10 +73,11 @@ snap:
 aur: dist-tar
 	@echo "Preparing AUR package for linux-iprojection $(VERSION) …"
 	glib-compile-resources --sourcedir=data data/linux_iprojection.gresource.xml --target=data/linux_iprojection.gresource
+	makepkg --printsrcinfo > .SRCINFO
 	mkdir -p build-aur
-	cp PKGBUILD build-aur/
+	cp PKGBUILD .SRCINFO build-aur/
 	cp dist/linux-iprojection-$(VERSION).tar.gz build-aur/
-	cd build-aur && makepkg -s --sign
+	cd build-aur && makepkg -sf --noconfirm
 	mkdir -p dist
 	mv build-aur/*.pkg.tar.zst dist/ || true
 	rm -rf build-aur

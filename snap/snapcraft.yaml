@@ -31,15 +31,19 @@ parts:
   linux-iprojection:
     plugin: python
     source: .
+    build-packages:
+      - libglib2.0-dev-bin
     stage-packages:
       - gir1.2-adw-1
       - libadwaita-1-0
       - gstreamer1.0-plugins-base
       - gstreamer1.0-plugins-good
+      - gstreamer1.0-plugins-ugly
       - gstreamer1.0-pipewire
       - gstreamer1.0-plugins-bad
       - gstreamer1.0-tools
     override-build: |
+      glib-compile-resources --sourcedir=data data/linux_iprojection.gresource.xml --target=data/linux_iprojection.gresource
       craftctl default
       install -Dm644 data/dev.linux_iprojection.LinuxIProjection.desktop $CRAFT_PART_INSTALL/share/applications/dev.linux_iprojection.LinuxIProjection.desktop
       install -Dm644 data/icons/hicolor/scalable/apps/dev.linux_iprojection.LinuxIProjection.svg $CRAFT_PART_INSTALL/share/icons/hicolor/scalable/apps/dev.linux_iprojection.LinuxIProjection.svg

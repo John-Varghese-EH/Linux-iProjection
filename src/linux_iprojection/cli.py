@@ -471,11 +471,14 @@ def main():
 Linux-iProjection: Native Linux control app for Epson projectors (ESC/VP.net + EShare)
 Built by John Varghese (J0X) | https://github.com/John-Varghese-EH
 """
+    from . import __version__
+
     parser = argparse.ArgumentParser(
         prog="linux-iprojection",
         description=ASCII_ART,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
+    parser.add_argument("-V", "--version", action="version", version=f"%(prog)s {__version__}")
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     # Discover

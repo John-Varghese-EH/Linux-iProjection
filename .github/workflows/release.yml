@@ -49,7 +49,7 @@ jobs:
         sudo apt-get install -y flatpak flatpak-builder appstream
         flatpak remote-add --user --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
         flatpak-builder --user --install-deps-from=flathub --force-clean --repo=repo build-dir packaging/flatpak/dev.linux_iprojection.LinuxIProjection.yml
-        flatpak build-bundle repo dist/linux-iprojection-nixos-x86_64.flatpak dev.linux_iprojection.LinuxIProjection
+        flatpak build-bundle repo dist/linux-iprojection-x86_64.flatpak dev.linux_iprojection.LinuxIProjection
         
     - name: Generate Checksums
       run: |
@@ -138,10 +138,10 @@ jobs:
           flatpak remote-add --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
           
           # Install Linux-iProjection
-          flatpak install flathub io.github.JohnVarghese.LinuxiProjection
+          flatpak install flathub dev.linux_iprojection.LinuxIProjection
           
           # Run it
-          flatpak run io.github.JohnVarghese.LinuxiProjection
+          flatpak run dev.linux_iprojection.LinuxIProjection
           ```
           
           ---
@@ -152,14 +152,18 @@ jobs:
 
     - name: Publish to Arch User Repository (AUR)
       continue-on-error: true
-      if: env.AUR_SSH_PRIVATE_KEY != ''
       env:
         AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
       run: |
+        if [ -z "${AUR_SSH_PRIVATE_KEY:-}" ]; then
+          echo "::notice::AUR_SSH_PRIVATE_KEY secret is not set; skipping AUR publish."
+          exit 0
+        fi
+
         VERSION="${GITHUB_REF_NAME#v}"
         TARBALL="dist/linux-iprojection-${VERSION}.tar.gz"
         if [ ! -f "$TARBALL" ]; then
-          echo "Release tarball $TARBALL not found, skipping AUR publish."
+          echo "::warning::Release tarball $TARBALL not found, skipping AUR publish."
           exit 0
         fi
 
@@ -176,8 +180,9 @@ jobs:
         # Setup SSH directory & key
         mkdir -p ~/.ssh
         chmod 700 ~/.ssh
-        echo "$AUR_SSH_PRIVATE_KEY" | tr -d '\r' > ~/.ssh/aur_key
+        printf '%s\n' "$AUR_SSH_PRIVATE_KEY" | tr -d '\r' > ~/.ssh/aur_key
         chmod 600 ~/.ssh/aur_key
+        trap 'rm -f ~/.ssh/aur_key' EXIT
 
         # Populate known hosts
         ssh-keyscan -H -t ed25519,ecdsa,rsa aur.archlinux.org >> ~/.ssh/known_hosts 2>/dev/null || true
@@ -193,34 +198,45 @@ jobs:
         EOF
         chmod 600 ~/.ssh/config
 
-        # Update local PKGBUILD & .SRCINFO
-        sed -i "s/^pkgver=.*/pkgver=${VERSION}/" PKGBUILD
-        sed -i "s/^_srcver=.*/_srcver=${VERSION}/" PKGBUILD
-        sed -i "s/^sha256sums=.*/sha256sums=('${SHA256}')/" PKGBUILD
+        # Update PKGBUILD and .SRCINFO deterministically
+        python3 - "$VERSION" "$SHA256" << 'PYEOF'
+        import re, sys
+        ver, sha = sys.argv[1], sys.argv[2]
 
-        sed -i "s/pkgver = .*/pkgver = ${VERSION}/" .SRCINFO
-        sed -i "s/source = linux-iprojection-.*::/source = linux-iprojection-${VERSION}.tar.gz::/" .SRCINFO
-        sed -i "s/download\/v[^\/]*\//download\/v${VERSION}\//" .SRCINFO
-        sed -i "s/linux-iprojection-.*\.tar\.gz/linux-iprojection-${VERSION}.tar.gz/" .SRCINFO
-        sed -i "s/sha256sums = .*/sha256sums = ${SHA256}/" .SRCINFO
+        with open("PKGBUILD", "r", encoding="utf-8") as f:
+            pb = f.read()
+        pb = re.sub(r"^pkgver=.*", f"pkgver={ver}", pb, flags=re.M)
+        pb = re.sub(r"^_srcver=.*", f"_srcver={ver}", pb, flags=re.M)
+        pb = re.sub(r"^sha256sums=.*", f"sha256sums=('{sha}')", pb, flags=re.M)
+        with open("PKGBUILD", "w", encoding="utf-8") as f:
+            f.write(pb)
+
+        with open(".SRCINFO", "r", encoding="utf-8") as f:
+            si = f.read()
+        si = re.sub(r"^(\tpkgver = ).*", rf"\g<1>{ver}", si, flags=re.M)
+        si = re.sub(
+            r"^(\tsource = )linux-iprojection-.*::https://github\.com/John-Varghese-EH/Linux-iProjection/releases/download/v[^/]+/linux-iprojection-.*\.tar\.gz",
+            rf"\g<1>linux-iprojection-{ver}.tar.gz::https://github.com/John-Varghese-EH/Linux-iProjection/releases/download/v{ver}/linux-iprojection-{ver}.tar.gz",
+            si,
+            flags=re.M,
+        )
+        si = re.sub(r"^(\tsha256sums = ).*", rf"\g<1>{sha}", si, flags=re.M)
+        with open(".SRCINFO", "w", encoding="utf-8") as f:
+            f.write(si)
+        PYEOF
 
         # Clone or initialize AUR repository
         rm -rf /tmp/aur
         if git clone ssh://aur@aur.archlinux.org/linux-iprojection.git /tmp/aur; then
           echo "Successfully cloned AUR package repository."
         else
-          echo "Repository clone returned code; initializing repo /tmp/aur..."
+          echo "Repository clone failed; initializing /tmp/aur..."
           mkdir -p /tmp/aur
-          cd /tmp/aur
-          git init
-          git remote add origin ssh://aur@aur.archlinux.org/linux-iprojection.git
-          cd -
+          git -C /tmp/aur init
+          git -C /tmp/aur remote add origin ssh://aur@aur.archlinux.org/linux-iprojection.git
         fi
 
-        # Copy updated PKGBUILD and .SRCINFO
-        cp PKGBUILD /tmp/aur/
-        cp .SRCINFO /tmp/aur/
-
+        cp PKGBUILD .SRCINFO /tmp/aur/
         cd /tmp/aur
         git config user.name "github-actions[bot]"
         git config user.email "github-actions[bot]@users.noreply.github.com"

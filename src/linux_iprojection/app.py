@@ -45,7 +45,7 @@ def _get_version() -> str:
 
             return __version__
         except (ImportError, Exception):
-            return "1.1.0"
+            return "1.4.1"
 
 
 # Async helper

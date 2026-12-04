@@ -10,7 +10,9 @@ import pytest
 
 from linux_iprojection.protocol import (
     EscVpNetClient,
+    ProjectorAuthRequiredError,
     ProjectorError,
+    ProjectorRejectedError,
     ProjectorUnreachableError,
     Source,
 )
@@ -67,7 +69,7 @@ async def test_fragmented_connect_response(handshake_connection, split_at):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("offset,value", [
     (0, 0), (10, 0x11), (11, 1), (12, 1), (13, 1), (15, 1),
-    *[(14, status) for status in (0, 0x40, 0x41, 0x43, 0x45, 0x53, 0x55, 0xFF)],
+    (14, 0), (14, 0xFF),
 ])
 async def test_invalid_connect_response(handshake_connection, offset, value):
     reader, writer = handshake_connection
@@ -80,6 +82,90 @@ async def test_invalid_connect_response(handshake_connection, offset, value):
     assert not client.connected
     writer.close.assert_called_once()
     writer.write.assert_called_once_with(b"ESC/VP.net\x10\x03\x00\x00\x00\x00")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status,expected_exc,expected_text", [
+    (0x40, ProjectorRejectedError, "Bad Request"),
+    (0x41, ProjectorAuthRequiredError, "Unauthorized"),
+    (0x43, ProjectorAuthRequiredError, "Forbidden"),
+    (0x45, ProjectorRejectedError, "Request not allowed"),
+    (0x53, ProjectorRejectedError, "Service Unavailable"),
+    (0x55, ProjectorRejectedError, "Protocol Version Not Supported"),
+])
+async def test_rejected_connect_response_preserves_reason(
+    handshake_connection, monkeypatch, status, expected_exc, expected_text
+):
+    """Valid non-0x20 CONNECT statuses must preserve the rejection reason and not raise ProjectorUnreachableError."""
+    monkeypatch.setattr("linux_iprojection.protocol.MAX_RETRIES", 2)
+    reader, writer = handshake_connection
+    reply = bytearray(b"ESC/VP.net\x10\x03\x00\x00\x20\x00")
+    reply[14] = status
+    reader.feed_data(reply)
+    if status == 0x53:
+        # 0x53 is retryable, so feed a second rejection for retry 2
+        reader.feed_data(reply)
+    client = EscVpNetClient("127.0.0.1")
+    with pytest.raises(expected_exc, match=expected_text) as exc_info:
+        await client.connect()
+    assert not isinstance(exc_info.value, ProjectorUnreachableError)
+    assert not client.connected
+    assert writer.close.call_count == (2 if status == 0x53 else 1)
+
+
+@pytest.mark.asyncio
+async def test_handshake_oserror_retries_and_recovers(mocker, monkeypatch):
+    """ConnectionResetError during handshake drain/read should close the failed writer and retry."""
+    monkeypatch.setattr("linux_iprojection.protocol.MAX_RETRIES", 2)
+
+    bad_reader = asyncio.StreamReader()
+    bad_writer = mocker.Mock(spec=asyncio.StreamWriter)
+    bad_writer.drain = mocker.AsyncMock(side_effect=ConnectionResetError("reset by peer"))
+    bad_writer.wait_closed = mocker.AsyncMock()
+
+    good_reader = asyncio.StreamReader()
+    good_reader.feed_data(b"ESC/VP.net\x10\x03\x00\x00\x20\x00")
+    good_writer = mocker.Mock(spec=asyncio.StreamWriter)
+    good_writer.drain = mocker.AsyncMock()
+    good_writer.wait_closed = mocker.AsyncMock()
+
+    mocker.patch("asyncio.open_connection", side_effect=[(bad_reader, bad_writer), (good_reader, good_writer)])
+    mocker.patch("asyncio.sleep", new=mocker.AsyncMock())
+
+    client = EscVpNetClient("127.0.0.1")
+    await client.connect()
+    assert client.connected
+    assert client._writer is good_writer
+    bad_writer.close.assert_called_once()
+    good_writer.close.assert_not_called()
+    await client.close()
+
+
+@pytest.mark.asyncio
+async def test_concurrent_connects_preserve_active_socket(mocker, monkeypatch):
+    """Concurrent connect() calls must not close or clear an active socket."""
+    monkeypatch.setattr("linux_iprojection.protocol.MAX_RETRIES", 1)
+
+    reader = asyncio.StreamReader()
+    writer = mocker.Mock(spec=asyncio.StreamWriter)
+    writer.drain = mocker.AsyncMock()
+    writer.wait_closed = mocker.AsyncMock()
+
+    async def slow_open(*_args, **_kwargs):
+        await asyncio.sleep(0.02)
+        reader.feed_data(b"ESC/VP.net\x10\x03\x00\x00\x20\x00")
+        return reader, writer
+
+    open_mock = mocker.patch("asyncio.open_connection", side_effect=slow_open)
+
+    client = EscVpNetClient("127.0.0.1")
+    await asyncio.gather(client.connect(), client.connect())
+
+    assert client.connected
+    assert client._writer is writer
+    open_mock.assert_called_once()
+    writer.close.assert_not_called()
+    await client.close()
 
 
 @pytest.mark.asyncio
@@ -486,5 +572,49 @@ async def test_escvp_password_required_error():
         server.close()
         await server.wait_closed()
 
+
+@pytest.mark.asyncio
+async def test_escvp_password_header_retry_on_unauthorized():
+    """On 0x41 Unauthorized with a password set, client reconnects with the 18-byte Password header (section 5.6.3)."""
+    password = "secret"
+    expected_header = b"\x01\x01" + b"secret".ljust(16, b"\x00")
+    attempts = 0
+
+    async def handle_client(reader, writer):
+        nonlocal attempts
+        attempts += 1
+        hdr = await reader.readexactly(16)
+        num_headers = hdr[15]
+        if num_headers == 0:
+            writer.write(b"ESC/VP.net\x10\x03\x00\x00\x41\x00")
+            await writer.drain()
+            writer.close()
+            await writer.wait_closed()
+            return
+
+        assert num_headers == 1
+        pw_hdr = await reader.readexactly(18)
+        assert pw_hdr == expected_header
+        writer.write(b"ESC/VP.net\x10\x03\x00\x00\x20\x00")
+        await writer.drain()
+
+        line = await reader.readuntil(b"\r")
+        assert b"PWR?" in line
+        writer.write(b"PWR=01\r\n:")
+        await writer.drain()
+        writer.close()
+        await writer.wait_closed()
+
+    server = await asyncio.start_server(handle_client, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+
+    try:
+        async with EscVpNetClient("127.0.0.1", port=port, password=password) as client:
+            resp = await client.send("PWR?")
+            assert resp == "PWR=01"
+        assert attempts == 2
+    finally:
+        server.close()
+        await server.wait_closed()
 
         

@@ -8,8 +8,9 @@ Documentation compiled directly from Epson network protocol specifications and p
 - TCP port 3629
 - 16-byte handshake: client sends `ESC/VP.net\x10\x03\x00\x00\x00\x00`
 - Successful CONNECT response: `ESC/VP.net\x10\x03\x00\x00\x20\x00` (status `0x20`, no additional headers)
+- Rejection status codes (byte 14): `0x40` Bad Request, `0x41` Unauthorized (retry with 18-byte Password header `\x01\x01` + 16-byte null-padded ASCII password and `0x01` header count), `0x43` Forbidden, `0x45` Request not allowed, `0x53` Service Unavailable (busy), `0x55` Protocol Version Not Supported
 - Commands then use the same TCP connection; no initial `:` prompt is required
-- See [Epson ESC/VP.net Software Development Manual](https://www.epson.com.au/d/pub/epson/techtips/escvp.netmanual_e_f.pdf), sections 5.4.1 and 5.6.3
+- See [Epson ESC/VP.net Software Development Manual](https://www.epson.com.au/d/pub/epson/techtips/escvp.netmanual_e_f.pdf), sections 5.4.1, 5.4.2, and 5.6.3
 
 ### Command Format
 - ASCII text commands terminated by `\r` (carriage return)
